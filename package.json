@@ -1,0 +1,29 @@
+{
+  "name": "pi-tt",
+  "version": "0.1.0",
+  "description": "Show Pi's current work and final run status in the terminal title.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nicholasxjy/pi-tt.git"
+  },
+  "homepage": "https://github.com/nicholasxjy/pi-tt#readme",
+  "bugs": {
+    "url": "https://github.com/nicholasxjy/pi-tt/issues"
+  },
+  "files": ["extension.ts", "CHANGELOG.md"],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": ["./extension.ts"]
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}
