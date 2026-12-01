@@ -198,6 +198,7 @@ const CONTAINER_RE = /^(?:docker(?:\s+compose)?|podman|kubectl|helm)(?:\s|$)/u;
 const SERVER_COMMAND_RE =
   /^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start|serve|preview)(?:[:\s-]|$)|(?:npx|pnpx|bunx)\s+(?:vite|next|astro|nuxt)(?:\s+(?:dev|start|preview))?(?:\s|$)|uvicorn(?:\s|$)|gunicorn(?:\s|$))/u;
 
+const TITLE_TAG_RE = /\[\[[^\[\]\r\n]*\]\]/gu;
 const TRIVIAL_SUMMARY_RE =
   /^(?:note|tip|warning|important|wait|okay|ok|hmm|thought|thinking|summary|update|result|answer|plan|注意|提示|总结|思考|计划)$/iu;
 const BOLD_HEADING_RE = /(?:^|\n)[ \t]*(?:#{1,6}[ \t]+)?\*\*([^*\n]+?)\*\*/gu;
@@ -230,14 +231,25 @@ function graphemeLength(text: string): number {
   return count;
 }
 
-function shortText(value: unknown, limit = 48): string {
-  if (typeof value !== 'string') return '';
-  const text = stripVTControlCharacters(value)
+function cleanTitleCharacters(value: string): string {
+  return stripVTControlCharacters(value)
+    .replace(TITLE_TAG_RE, '')
+    .normalize('NFC')
+    // Remove whole emoji before filtering so a keycap cannot leave a stray digit or '#'.
+    .replace(/\p{RGI_Emoji}|[#*0-9]\u20e3/gv, '')
     .replace(/[\p{Cc}\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069\ufeff]/gu, ' ')
+    .replace(/\p{Default_Ignorable_Code_Point}|[^\p{L}\p{N}\p{P}\s]/gu, '')
     .replace(/\s+/gu, ' ')
     .trim();
+}
+
+function truncateText(text: string, limit: number): string {
   const segments = Array.from(graphemeSegmenter.segment(text), ({ segment }) => segment);
   return segments.length <= limit ? text : `${segments.slice(0, limit - 1).join('').trimEnd()}…`;
+}
+
+function shortText(value: unknown, limit: number): string {
+  return typeof value === 'string' ? truncateText(cleanTitleCharacters(value), limit) : '';
 }
 
 function basename(value: unknown): string {
@@ -264,7 +276,7 @@ function trimAtClauseBoundary(text: string, limit = 48): string {
       idx = text.indexOf(sep, idx + sep.length);
     }
   }
-  return bestPrefix || shortText(text, limit);
+  return bestPrefix || truncateText(text, limit);
 }
 
 const BLOCK_HTML_TAG_RE =
@@ -278,6 +290,7 @@ const LINE_PREFIX_RE =
 
 function stripMarkdown(value: string): string {
   let text = value
+    .replace(TITLE_TAG_RE, '')
     .replace(/<!--[\s\S]*?-->/gu, '')
     .replace(/<(https?:\/\/[^>\s]+)>/giu, '$1')
     .replace(/<mailto:([^>\s]+)>/giu, '$1')
@@ -318,30 +331,31 @@ function stripMarkdown(value: string): string {
       .trim();
   });
 
-  return lines.join(' ').replace(/\s+/gu, ' ').trim();
+  return cleanTitleCharacters(lines.join(' '));
 }
 
 function plainTitleText(value: unknown, limit = 48): string {
   if (typeof value !== 'string') return '';
-  return shortText(stripMarkdown(value), limit);
+  return truncateText(stripMarkdown(value), limit);
 }
 
 function cleanSummaryText(value: string, limit = 48): string {
   const text = stripMarkdown(value)
     .replace(/[:：.。…;；,，—-]+$/u, '')
     .trim();
-  const cleaned = shortText(trimAtClauseBoundary(text, limit), limit);
+  const cleaned = trimAtClauseBoundary(text, limit);
   if (graphemeLength(cleaned) < 2 || TRIVIAL_SUMMARY_RE.test(cleaned)) return '';
   return cleaned;
 }
 
 function extractLatestThinkingHeader(text: string, finalized: boolean): string {
   let latest = '';
+  const source = text.replace(TITLE_TAG_RE, '');
   BOLD_HEADING_RE.lastIndex = 0;
-  for (const match of text.matchAll(BOLD_HEADING_RE)) {
+  for (const match of source.matchAll(BOLD_HEADING_RE)) {
     const raw = match[1] ?? '';
     const matchEnd = (match.index ?? 0) + match[0].length;
-    const rest = text.slice(matchEnd);
+    const rest = source.slice(matchEnd);
     const hasCompletedLine = /^[ \t]*[:：]?[ \t]*\n/u.test(rest);
     const hasInlineColonBody =
       /^[ \t]*[:：][ \t]+/u.test(rest) ||
@@ -355,16 +369,15 @@ function extractLatestThinkingHeader(text: string, finalized: boolean): string {
 }
 
 function extractFirstSentence(text: string): string {
-  const cleanedComments = text.replace(/<!--[\s\S]*?-->/gu, '');
-  const lines = cleanedComments.split(/\r?\n/u);
+  const lines = text.replace(TITLE_TAG_RE, '').replace(/<!--[\s\S]*?-->/gu, '').split(/\r?\n/u);
   let firstLine = '';
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) return '';
     if (/^(?:[-*_][ \t]*){3,}$/u.test(trimmed)) continue;
-    firstLine = trimmed;
-    break;
+    firstLine = stripMarkdown(trimmed);
+    if (firstLine) break;
   }
   if (!firstLine) return '';
   const match = /[。！？]|[.!?](?=\s|$)/u.exec(firstLine);
@@ -380,13 +393,13 @@ function stripConversationalLeadIn(text: string): string {
 function extractCommentarySummary(text: string): string {
   const header = extractLatestThinkingHeader(text, true);
   if (header) return header;
-  const first = stripMarkdown(extractFirstSentence(text));
+  const first = extractFirstSentence(text);
   if (!first) return '';
   return cleanSummaryText(stripConversationalLeadIn(first));
 }
 
 function extractThinkingIntentFallback(head: string): string {
-  const first = stripMarkdown(extractFirstSentence(head));
+  const first = extractFirstSentence(head);
   if (!first) return '';
   const match = THINKING_INTENT_PREFIX_RE.exec(first);
   if (!match) return '';

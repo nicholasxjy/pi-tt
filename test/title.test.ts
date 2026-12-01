@@ -541,29 +541,38 @@ test('rpc mode writes titles while print and json modes stay silent', async () =
   }
 });
 
-test('titles are bounded by grapheme cluster and single-line without splitting ZWJ emoji', async () => {
-  const controls = '\n\r\t\u0000\u0007\u001b\u007f\u0085\u200e\u2028\u2029\u202e';
-  const family = '👨‍👩‍👧‍👦';
-  const longEmoji = family.repeat(60);
-  const session = await createSession({ name: `登录${controls}修复${longEmoji}` });
+test('titles keep letters, numbers and punctuation, normalize spaces and remove symbol sequences before truncating', async () => {
+  const controls = '\n\r\t\u0000\u0007\u007f\u0085\u200e\u2028\u2029\u202e';
+  const decoration = '👨‍👩‍👧‍👦🏳️‍🌈👍🏽1️⃣#⃣→★＋'.repeat(60);
+  const session = await createSession({ name: `${decoration}登录${controls}修复 ２.０！` });
   await session.emit('agent_start');
-  assert.match(session.title ?? '', /登录/u);
-  // Ensure no broken ZWJ fragments (no isolated trailing ZWJ before ellipsis).
-  assert.equal((session.title ?? '').includes('\u200d…'), false);
+  assert.equal(session.title, '执行中 · 登录 修复 ２.０！');
   await session.finish();
 
   const longText = 'x'.repeat(2048);
   session.rename(taskName);
   await session.emit('agent_start');
-  const tool = await session.startTool('bash', { displaySummary: `检查${controls}配置${longText}` });
-  assertWorkingTitle(session, '检查');
+  const tool = await session.startTool('bash', { displaySummary: `[[In progress]] 🧪 Cafe\u0301（v2）✓：state[0]！ ${longText}` });
+  assertWorkingTitle(session, 'Café（v2）：state[0]！');
+  assert.ok(session.title?.includes('…'));
   await session.endTool(tool);
   await session.finish();
 
   for (const title of session.titles) {
-    assert.doesNotMatch(title, /[\p{Cc}\u200e\u2028\u2029\u202e]/u);
+    assert.doesNotMatch(title, /[^\p{L}\p{N}\p{P} ]/u);
     assert.ok([...title].length <= 256, 'Expected at most 256 characters in a terminal title');
   }
+});
+
+test('symbol-only names and summaries fall back to readable titles', async () => {
+  const session = await createSession({ name: '🚧', cwd: '/work/🧪proj✓' });
+  await session.emit('agent_start');
+  assert.equal(session.title, '执行中 · proj');
+  const tool = await session.startTool('edit', { displaySummary: '[[Review]]✅→', path: '/src/★fix٢.ts' });
+  assert.equal(session.title, '修改 fix٢.ts · proj');
+  await session.endTool(tool);
+  await session.finish();
+  assert.equal(session.title, '修改 fix٢.ts · 已完成');
 });
 
 test('basename handles dot, dot-dot, and root cwd cleanly', async () => {
@@ -992,6 +1001,33 @@ test('unnamed session upgrades firstStep to rich narrative and settles under it'
   assert.equal(session.title, '重构会话标题提取 · 已完成');
 });
 
+test('double-bracket tags disappear before title truncation and tool fallback', async () => {
+  const session = await createSession({ name: `[[${'状态'.repeat(32)}]] 登录[v2]` });
+  await session.emit('agent_start');
+  assert.equal(session.title, '执行中 · 登录[v2]');
+
+  const tool = await session.startTool('bash', {
+    displaySummary: '[[Review]][[In progress]]核对 [OAuth](https://example.com) 回调[[备注]]：state[0]，重试！',
+  });
+  assert.equal(session.title, '核对 OAuth 回调：state[0]，重试！ · 登录[v2]');
+  await session.endTool(tool);
+
+  const fallback = await session.startTool('edit', { displaySummary: '[[Done]] [[]]', path: '/src/[[旧版]]auth.ts' });
+  assert.equal(session.title, '修改 auth.ts · 登录[v2]');
+  await session.endTool(fallback);
+  await session.finish();
+  assert.equal(session.title, '登录[v2] · 已完成');
+});
+
+test('a tag-only commentary line and punctuation inside tags do not hide the first sentence', async () => {
+  const session = await createSession();
+  await session.emit('agent_start');
+  await session.assistantEnd('toolUse', [{
+    type: 'text', text: '[[Investigate]][[已确认。]]\n我先检查 OAuth、回调和 state[0]。然后运行测试。',
+  }]);
+  assert.equal(session.title, '检查 OAuth、回调和 state[0] · 登录修复');
+});
+
 test('titles strip markdown syntax and html tags across all sources while preserving identifiers', async () => {
   const session = await createSession({ name: '**`登录` _修复_** <span>v2</span>' });
   await session.emit('agent_start');
@@ -1015,7 +1051,7 @@ test('titles strip markdown syntax and html tags across all sources while preser
     content: '<!-- meta -->\n> - [x] ### **好的，我先**排查*回调*与 <b>user_id</b> 和 <kbd>Array<string></kbd> 处理！',
     partial: { role: 'assistant', content: [{ type: 'text', text: '', textSignature: commentarySig }] },
   });
-  assert.equal(session.title, '排查回调与 user_id 和 Array<string> 处理 · 登录 修复 v2');
+  assert.equal(session.title, '排查回调与 user_id 和 Arraystring 处理 · 登录 修复 v2');
 
   // Declared tool summaries, display.name, bash.description, and plan/todo steps strip Markdown/HTML.
   const tool1 = await session.startTool('bash', {
