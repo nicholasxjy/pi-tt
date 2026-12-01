@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setImmediate as tick } from 'node:timers/promises';
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
@@ -54,6 +55,26 @@ interface CreateSessionOptions {
   readonly cwd?: string;
   readonly flags?: Readonly<Record<string, boolean | string | undefined>>;
   readonly setTitleImpl?: (title: string, titles: string[]) => void;
+  readonly branch?: Record<string, unknown>[];
+}
+
+interface SavedEntry {
+  readonly type: 'custom';
+  readonly customType: string;
+  readonly data: unknown;
+}
+
+interface SummaryModelCall {
+  readonly model: unknown;
+  readonly context: {
+    readonly systemPrompt: string;
+    readonly messages: readonly { role: string; content: string; timestamp: number }[];
+  };
+  readonly options: {
+    readonly maxTokens: number;
+    readonly cacheRetention: string;
+    readonly signal: AbortSignal;
+  };
 }
 
 interface MockSession {
@@ -70,11 +91,20 @@ interface MockSession {
     content?: Record<string, unknown>[],
   ) => Promise<void>;
   readonly finish: (outcome?: 'completed' | 'aborted' | 'error') => Promise<void>;
+  readonly userPrompt: (text?: string, source?: 'interactive' | 'rpc') => Promise<void>;
+  readonly mockModel: (
+    responder: (model: unknown, context: SummaryModelCall['context'], options: SummaryModelCall['options']) => unknown,
+    model?: Record<string, unknown>,
+  ) => SummaryModelCall[];
+  readonly setBranch: (entries: Record<string, unknown>[]) => void;
   readonly handlers: ReadonlyMap<string, Set<MockHandler>>;
   readonly commands: ReadonlyMap<string, MockCommand>;
   readonly registeredFlags: ReadonlyMap<string, MockFlagDefinition>;
   readonly titles: string[];
   readonly notifications: NotificationRecord[];
+  readonly saved: SavedEntry[];
+  readonly ctx: Record<string, unknown>;
+  readonly pi: Record<string, unknown>;
   readonly rename: (nextName: string | undefined) => void;
   readonly title: string | undefined;
 }
@@ -94,12 +124,17 @@ async function createSession(options: CreateSessionOptions = {}): Promise<MockSe
   const registeredFlags = new Map<string, MockFlagDefinition>();
   const titles: string[] = [];
   const notifications: NotificationRecord[] = [];
+  const saved: SavedEntry[] = [];
+  let branch: Record<string, unknown>[] = options.branch ? [...options.branch] : [];
   let nextToolId = 0;
 
   const ctx = {
     mode,
     hasUI,
     cwd,
+    sessionManager: {
+      getBranch: () => branch,
+    },
     ui: {
       setTitle(title: string) {
         if (setTitleImpl) setTitleImpl(title, titles);
@@ -130,6 +165,11 @@ async function createSession(options: CreateSessionOptions = {}): Promise<MockSe
     },
     registerCommand(commandName: string, commandOptions: MockCommand) {
       commands.set(commandName, commandOptions);
+    },
+    appendEntry(customType: string, data: unknown) {
+      const savedEntry: SavedEntry = { type: 'custom', customType, data };
+      saved.push(savedEntry);
+      branch.push(savedEntry as unknown as Record<string, unknown>);
     },
     getSessionName: () => sessionName,
   } as unknown as ExtensionAPI;
@@ -198,6 +238,31 @@ async function createSession(options: CreateSessionOptions = {}): Promise<MockSe
     await emit('agent_settled', { aborted: outcome === 'aborted' });
   }
 
+  async function userPrompt(text = '', source: 'interactive' | 'rpc' = 'interactive'): Promise<void> {
+    await emit('input', { text, source });
+    await emit('before_agent_start', { messageType: 'user', prompt: text });
+  }
+
+  function mockModel(
+    responder: (model: unknown, context: SummaryModelCall['context'], options: SummaryModelCall['options']) => unknown,
+    model: Record<string, unknown> = { id: 'summary-model', provider: 'test' },
+  ): SummaryModelCall[] {
+    const calls: SummaryModelCall[] = [];
+    const mutableCtx = ctx as unknown as Record<string, unknown>;
+    mutableCtx.model = model;
+    mutableCtx.modelRegistry = {
+      streamSimple(
+        m: unknown,
+        context: SummaryModelCall['context'],
+        streamOptions: SummaryModelCall['options'],
+      ) {
+        calls.push({ model: m, context, options: streamOptions });
+        return { result: () => Promise.resolve().then(() => responder(m, context, streamOptions)) };
+      },
+    };
+    return calls;
+  }
+
   await emit('session_start', { reason: 'startup' });
   return {
     emit,
@@ -207,11 +272,17 @@ async function createSession(options: CreateSessionOptions = {}): Promise<MockSe
     streamUpdate,
     assistantEnd,
     finish,
+    userPrompt,
+    mockModel,
+    setBranch: (entries: Record<string, unknown>[]) => { branch = entries; },
     handlers,
     commands,
     registeredFlags,
     titles,
     notifications,
+    saved,
+    ctx: ctx as unknown as Record<string, unknown>,
+    pi: pi as unknown as Record<string, unknown>,
     rename: (nextName: string | undefined) => { sessionName = nextName; },
     get title() { return titles.at(-1); },
   };
@@ -443,7 +514,8 @@ test('session_info_changed updates title synchronously during run and while sett
   await session.emit('session_info_changed', { name: '最终命名' });
   assert.equal(session.title, '最终命名 · 已完成');
 
-  // Clearing settled status via /tree returns to default title and clears lastTitle.
+  // Clearing settled status via /tree to a branch without a saved title returns to default title and clears lastTitle.
+  session.setBranch([]);
   await session.emit('session_tree', { newLeafId: 'leaf1', oldLeafId: 'leaf0' });
   assert.equal(session.title, 'π - 最终命名 - pi-tt');
 
@@ -1090,4 +1162,316 @@ test('titles strip markdown syntax and html tags across all sources while preser
 
   await session.finish();
   assert.equal(session.title, '登录 修复 v2 · 已完成');
+});
+
+test('session titles persist on branch, restore on reload/tree, and survive Pi retitling', async () => {
+  const session = await createSession();
+  await session.emit('agent_start');
+  const tool = await session.startTool('bash', { command: 'npm test', displaySummary: 'Verify tests' });
+  await session.endTool(tool);
+  assert.equal(session.saved.length, 2);
+  assert.equal((session.saved.at(-1)?.data as { title?: string })?.title, 'Verify tests · 登录修复');
+
+  // Duplicate renders do not append duplicate custom entries.
+  const tool2 = await session.startTool('bash', { command: 'npm test', displaySummary: 'Verify tests' });
+  await session.endTool(tool2);
+  assert.equal(session.saved.length, 2);
+
+  // Restore saved branch entry in a fresh session (reload/resume).
+  const entry = (title: unknown) => ({ type: 'custom', customType: 'pi-tt-title', data: { title } });
+  const resumed = await createSession({
+    branch: [entry('Earlier step'), { type: 'custom', customType: 'other', data: { title: 'ignored' } }, entry('Latest step'), entry(42)],
+  });
+  assert.deepEqual(resumed.titles, [], 'restoration waits for Pi to set its base title');
+  await tick();
+  assert.deepEqual(resumed.titles, ['Latest step']);
+  assert.equal(resumed.saved.length, 0, 'restoration does not re-append entries');
+
+  // Pi overwriting title on session_info_changed is reclaimed on the next tick.
+  await resumed.emit('session_info_changed', { name: '登录修复' });
+  (resumed.ctx.ui as { setTitle(title: string): void }).setTitle("Pi's default title");
+  await tick();
+  assert.equal(resumed.title, 'Latest step');
+
+  // Switching branches via /tree restores the target branch or clears to default on empty branch.
+  resumed.setBranch([entry('Other branch')]);
+  await resumed.emit('session_tree', { newLeafId: 'b1', oldLeafId: 'a1' });
+  await tick();
+  assert.equal(resumed.title, 'Other branch');
+
+  resumed.setBranch([]);
+  await resumed.emit('session_tree', { newLeafId: 'c1', oldLeafId: 'b1' });
+  assert.equal(resumed.title, 'π - 登录修复 - pi-tt');
+  const countAfterEmptyTree = resumed.titles.length;
+  await tick();
+  assert.equal(resumed.titles.length, countAfterEmptyTree, 'empty branch does not reassert stale title');
+});
+
+test('pending reassert writes are cancelled on session_shutdown and /tt off', async () => {
+  const entry = (title: unknown) => ({ type: 'custom', customType: 'pi-tt-title', data: { title } });
+  const s1 = await createSession({ branch: [entry('Saved step')] });
+  await s1.emit('session_shutdown', { reason: 'reload' });
+  await tick();
+  assert.deepEqual(s1.titles, []);
+
+  const s2 = await createSession();
+  await s2.emit('agent_start');
+  await s2.finish();
+  await s2.runCommand('tt', 'off');
+  const countAfterOff = s2.titles.length;
+  await tick();
+  assert.equal(s2.titles.length, countAfterOff);
+});
+
+test('settled tasks summarize asynchronously once after retries and respect queued human prompts', async () => {
+  const session = await createSession({ name: undefined });
+  let resolveSummary!: (value: unknown) => void;
+  const calls = session.mockModel(() => new Promise((resolve) => { resolveSummary = resolve; }));
+
+  await session.userPrompt('Check why **tests** failed\n\nand fix them');
+  await session.emit('agent_start');
+  const t1 = await session.startTool('bash', { command: 'npm test', displaySummary: '运行测试' });
+  await session.endTool(t1);
+  await session.emit('agent_end', { messages: [{ role: 'assistant', content: [], stopReason: 'error' }] });
+
+  // Retry succeeds; extension steer/followUp noise must not replace human prompt.
+  await session.emit('agent_start');
+  await session.emit('input', { text: 'Extension steer', source: 'extension', streamingBehavior: 'steer' });
+  await session.emit('input', { text: 'Focus on auth **callback** failure', source: 'interactive', streamingBehavior: 'steer' });
+  await session.emit('input', { text: 'More extension noise', source: 'extension', streamingBehavior: 'followUp' });
+  await session.emit('agent_end', {
+    messages: [
+      { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text: 'Checking logs' }] },
+      {
+        role: 'assistant',
+        stopReason: 'stop',
+        content: [
+          { type: 'thinking', thinking: 'Internal' },
+          { type: 'text', text: 'Fixed the auth callback test.' },
+        ],
+      },
+    ],
+  });
+  assert.equal(calls.length, 0, 'summary starts only on settlement');
+
+  await session.emit('agent_settled', { aborted: false });
+  await session.emit('agent_settled', { aborted: false });
+  assert.equal(calls.length, 1, 'duplicate settlement emits at most one summary request');
+  assert.equal(session.title, '运行测试 · 已完成');
+
+  const [{ model, context, options }] = calls;
+  assert.equal(model, session.ctx.model);
+  assert.equal(typeof context.systemPrompt, 'string');
+  assert.equal(context.messages.length, 1);
+  assert.equal(context.messages[0]?.role, 'user');
+  assert.deepEqual(JSON.parse(context.messages[0]?.content ?? '{}'), {
+    request: 'Focus on auth **callback** failure',
+    reply: 'Fixed the auth callback test.',
+  });
+  assert.equal(options.cacheRetention, 'none');
+  assert.ok(options.signal instanceof AbortSignal);
+
+  resolveSummary({
+    stopReason: 'stop',
+    content: [{ type: 'thinking', thinking: 'Draft' }, { type: 'text', text: '**Fixed** auth callback' }],
+  });
+  await tick();
+  assert.equal(session.title, 'Fixed auth callback · 已完成');
+  assert.equal((session.saved.at(-1)?.data as { title?: string })?.title, 'Fixed auth callback · 已完成');
+
+  // Pi overwriting title at settlement is reclaimed on next tick.
+  (session.ctx.ui as { setTitle(title: string): void }).setTitle("Pi's default title");
+  await tick();
+  assert.equal(session.title, 'Fixed auth callback · 已完成');
+});
+
+test('extension triggers, custom turns, and failed/aborted runs do not trigger completion summarization', async () => {
+  const session = await createSession({ name: undefined });
+  const calls = session.mockModel(() => ({ stopReason: 'stop', content: [{ type: 'text', text: 'Should not run' }] }));
+
+  // 1. Custom idle trigger
+  await session.emit('before_agent_start', { messageType: 'custom', prompt: 'Scheduled check' });
+  await session.emit('agent_start');
+  await session.emit('agent_end', { messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done' }] }] });
+  await session.emit('agent_settled', { aborted: false });
+  await tick();
+
+  // 2. Extension-sourced input
+  await session.emit('input', { text: 'Automated prompt', source: 'extension' });
+  await session.emit('before_agent_start', { messageType: 'user', prompt: 'Automated prompt' });
+  await session.emit('agent_start');
+  await session.emit('agent_end', { messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done' }] }] });
+  await session.emit('agent_settled', { aborted: false });
+  await tick();
+
+  // 3. Aborted run after a stop-reason message
+  await session.userPrompt('Valid prompt');
+  await session.emit('agent_start');
+  await session.emit('agent_end', { messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Partial' }] }] });
+  await session.emit('agent_settled', { aborted: true });
+  await tick();
+
+  assert.deepEqual(calls, []);
+});
+
+test('in-flight summaries are aborted and ignored on new run, shutdown, and /tt off', async () => {
+  const session = await createSession({ name: undefined });
+  let resolveFirst!: (value: unknown) => void;
+  let callIndex = 0;
+  const calls = session.mockModel(() => {
+    callIndex++;
+    if (callIndex === 1) return new Promise((resolve) => { resolveFirst = resolve; });
+    return { stopReason: 'stop', content: [{ type: 'text', text: 'Second summary' }] };
+  });
+
+  await session.userPrompt('First task');
+  await session.emit('agent_start');
+  await session.emit('agent_end', { messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'First reply' }] }] });
+  await session.emit('agent_settled', { aborted: false });
+  assert.equal(calls.length, 1);
+
+  await session.userPrompt('Second task');
+  await session.emit('agent_start');
+  const r = await session.startTool('read', { path: 'next.ts' });
+  await session.endTool(r);
+  assert.equal(calls[0]?.options.signal.aborted, true);
+
+  resolveFirst({ stopReason: 'stop', content: [{ type: 'text', text: 'Stale summary' }] });
+  await tick();
+  assert.equal(session.title, '检查 next.ts · pi-tt');
+
+  await session.emit('agent_end', { messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Second reply' }] }] });
+  await session.emit('agent_settled', { aborted: false });
+  await tick();
+  assert.equal(session.title, 'Second summary · 已完成');
+
+  // Shutdown aborts in-flight summary.
+  let resolveThird!: (value: unknown) => void;
+  const s2 = await createSession({ name: undefined });
+  const c2 = s2.mockModel(() => new Promise((resolve) => { resolveThird = resolve; }));
+  await s2.userPrompt('Before shutdown');
+  await s2.emit('agent_start');
+  await s2.emit('agent_end', { messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done' }] }] });
+  await s2.emit('agent_settled', { aborted: false });
+  assert.equal(c2.length, 1);
+  await s2.emit('session_shutdown', { reason: 'reload' });
+  assert.equal(c2[0]?.options.signal.aborted, true);
+  resolveThird({ stopReason: 'stop', content: [{ type: 'text', text: 'Late summary' }] });
+  await tick();
+  assert.equal(s2.saved.some((e) => (e.data as { title?: string })?.title?.includes('Late summary')), false);
+});
+
+test('--no-tt-summary disables background model calls and falls back locally for unnamed runs', async () => {
+  const session = await createSession({ name: undefined, flags: { 'no-tt-summary': true } });
+  const calls = session.mockModel(() => ({ stopReason: 'stop', content: [{ type: 'text', text: 'Model summary' }] }));
+
+  const padding = `<!--\n${'metadata '.repeat(550)}\n-->\n\n`;
+  await session.userPrompt(`${padding}# 修复 **登录解析** 流程\n\n详细说明。`);
+  await session.emit('agent_start');
+  await session.emit('agent_end', { messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '已完成' }] }] });
+  await session.emit('agent_settled', { aborted: false });
+  await tick();
+
+  assert.deepEqual(calls, []);
+  assert.equal(session.title, '修复 登录解析 流程 · 已完成');
+
+  // Failed model summary also falls back locally.
+  const s2 = await createSession({ name: undefined });
+  s2.mockModel(() => Promise.reject(new Error('network error')));
+  await s2.userPrompt('---\n\n<!-- only comment -->');
+  await s2.emit('agent_start');
+  await s2.emit('agent_end', { messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '已修复[标题][ref]\n\n[ref]: https://example.test' }] }] });
+  await s2.emit('agent_settled', { aborted: false });
+  await tick();
+  assert.equal(s2.title, '已修复标题 · 已完成');
+});
+
+test('inline code literals, table rows, and display.name precedence behave cleanly', async () => {
+  const session = await createSession();
+  await session.emit('agent_start');
+
+  const tool = await session.startTool('codemode', {
+    display: { name: '更新 `**config_a_b**` 与 \\*星号\\*' },
+    displaySummary: '较低优先级摘要',
+  });
+  assert.equal(session.title, '更新 **config_a_b** 与 *星号* · 登录修复');
+  await session.endTool(tool);
+
+  await session.emit('turn_start', { turnIndex: 1, timestamp: 2 });
+  await session.assistantEnd('toolUse', [
+    { type: 'text', text: '| **检查** | `结果` |\n| --- | --- |\n| 测试 | 通过 |' },
+  ]);
+  assert.equal(session.title, '检查 结果 · 登录修复');
+});
+
+test('persistence, branch read, and title write errors never interrupt execution', async () => {
+  const session = await createSession();
+  session.pi.appendEntry = () => { throw new Error('read-only session'); };
+  (session.ctx.sessionManager as { getBranch: () => unknown }).getBranch = () => { throw new Error('unavailable'); };
+  (session.ctx.ui as { setTitle: () => void }).setTitle = () => { throw new Error('closed terminal'); };
+
+  await assert.doesNotReject(async () => {
+    await session.emit('session_start', { reason: 'reload' });
+    await session.emit('agent_start');
+    const t = await session.startTool('bash', { command: 'npm test', displaySummary: 'Still safe' });
+    await session.endTool(t);
+    await session.finish();
+    await session.emit('session_tree', { newLeafId: 'x', oldLeafId: 'y' });
+    await tick();
+  });
+});
+
+test('native completion notifications are opt-in via --tt-notify and sanitize OSC payloads', async (t) => {
+  const tty = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+  const termProgram = process.env.TERM_PROGRAM;
+  const kittyWindow = process.env.KITTY_WINDOW_ID;
+  t.after(() => {
+    if (tty) Object.defineProperty(process.stdout, 'isTTY', tty);
+    else Reflect.deleteProperty(process.stdout, 'isTTY');
+    if (termProgram === undefined) delete process.env.TERM_PROGRAM;
+    else process.env.TERM_PROGRAM = termProgram;
+    if (kittyWindow === undefined) delete process.env.KITTY_WINDOW_ID;
+    else process.env.KITTY_WINDOW_ID = kittyWindow;
+  });
+
+  Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+  const oscWrites: string[] = [];
+  const originalWrite = process.stdout.write.bind(process.stdout);
+  t.mock.method(process.stdout, 'write', (chunk: string | Uint8Array, ...args: unknown[]) => {
+    if (typeof chunk !== 'string' || !chunk.startsWith('\x1b]')) return originalWrite(chunk, ...(args as []));
+    oscWrites.push(chunk);
+    return true;
+  });
+
+  // Disabled by default.
+  process.env.TERM_PROGRAM = 'ghostty';
+  delete process.env.KITTY_WINDOW_ID;
+  const silent = await createSession({ name: undefined });
+  await silent.userPrompt('测试静默');
+  await silent.emit('agent_start');
+  await silent.emit('agent_end', { messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done' }] }] });
+  await silent.emit('agent_settled', { aborted: false });
+  await tick();
+  assert.deepEqual(oscWrites, []);
+
+  // Ghostty OSC 777 sanitizes semicolons.
+  const ghostty = await createSession({ name: undefined, flags: { 'tt-notify': true } });
+  await ghostty.userPrompt('修复标题; 验证通知');
+  await ghostty.emit('agent_start');
+  await ghostty.emit('agent_end', { messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done' }] }] });
+  await ghostty.emit('agent_settled', { aborted: false });
+  await tick();
+
+  // Kitty OSC 99 preserves semicolons.
+  process.env.KITTY_WINDOW_ID = '1';
+  await ghostty.userPrompt('修复标题; 验证通知');
+  await ghostty.emit('agent_start');
+  await ghostty.emit('agent_end', { messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done' }] }] });
+  await ghostty.emit('agent_settled', { aborted: false });
+  await tick();
+
+  assert.deepEqual(oscWrites, [
+    '\x1b]777;notify;Pi;修复标题, 验证通知 · 已完成\x07',
+    '\x1b]99;;修复标题; 验证通知 · 已完成\x1b\\',
+  ]);
 });
