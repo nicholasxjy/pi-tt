@@ -61,7 +61,14 @@ interface MockSession {
   readonly runCommand: (commandName: string, args?: string) => Promise<void>;
   readonly startTool: (toolName: string, args: unknown, options?: StartToolOptions) => Promise<ToolHandle>;
   readonly endTool: (tool: ToolHandle, options?: EndToolOptions) => Promise<void>;
-  readonly assistantEnd: (stopReason?: 'stop' | 'length' | 'toolUse' | 'error' | 'aborted') => Promise<void>;
+  readonly streamUpdate: (
+    assistantMessageEvent: Record<string, unknown>,
+    message?: Record<string, unknown>,
+  ) => Promise<void>;
+  readonly assistantEnd: (
+    stopReason?: 'stop' | 'length' | 'toolUse' | 'error' | 'aborted',
+    content?: Record<string, unknown>[],
+  ) => Promise<void>;
   readonly finish: (outcome?: 'completed' | 'aborted' | 'error') => Promise<void>;
   readonly handlers: ReadonlyMap<string, Set<MockHandler>>;
   readonly commands: ReadonlyMap<string, MockCommand>;
@@ -164,13 +171,21 @@ async function createSession(options: CreateSessionOptions = {}): Promise<MockSe
     await emit('tool_execution_end', payload);
   }
 
+  async function streamUpdate(
+    assistantMessageEvent: Record<string, unknown>,
+    message: Record<string, unknown> = { role: 'assistant', content: [] },
+  ): Promise<void> {
+    await emit('message_update', { message, assistantMessageEvent });
+  }
+
   async function assistantEnd(
     stopReason: 'stop' | 'length' | 'toolUse' | 'error' | 'aborted' = 'stop',
+    content: Record<string, unknown>[] = [],
   ): Promise<void> {
     await emit('message_end', {
       message: {
         role: 'assistant',
-        content: [],
+        content,
         stopReason,
       },
     });
@@ -189,6 +204,7 @@ async function createSession(options: CreateSessionOptions = {}): Promise<MockSe
     runCommand,
     startTool,
     endTool,
+    streamUpdate,
     assistantEnd,
     finish,
     handlers,
@@ -718,4 +734,260 @@ test('CLI flags --no-tt and --tt-lang configure initial behavior', async () => {
   assert.equal(english.title, 'Working · 登录修复');
   await english.finish('aborted');
   assert.equal(english.title, '登录修复 · Aborted');
+});
+
+test('streaming thinking bold headers update live across sections and prevent undeclared tool downgrade', async () => {
+  const session = await createSession();
+  await session.emit('agent_start');
+  await session.emit('turn_start', { turnIndex: 0, timestamp: 1 });
+  await session.emit('message_start', { message: { role: 'assistant', content: [] } });
+  await session.streamUpdate({ type: 'thinking_start', contentIndex: 0 });
+
+  // Incomplete heading and mid-sentence bold tokens must not update the title prematurely.
+  await session.streamUpdate({ type: 'thinking_delta', contentIndex: 0, delta: '**Inspecting' });
+  assert.equal(session.title, '执行中 · 登录修复');
+
+  await session.streamUpdate({ type: 'thinking_delta', contentIndex: 0, delta: ' token flow**\nI suspect **auth.ts** has a bug.\n' });
+  assertWorkingTitle(session, 'Inspecting token flow');
+  assert.doesNotMatch(session.title ?? '', /auth\.ts/u);
+
+  // Second bold section updates live.
+  await session.streamUpdate({ type: 'thinking_delta', contentIndex: 0, delta: '\n**排查 `OAuth` 回调校验**：\n准备检查相关代码。' });
+  assertWorkingTitle(session, '排查 OAuth 回调校验');
+
+  await session.streamUpdate({ type: 'thinking_end', contentIndex: 0, content: '' });
+
+  // Undeclared read and generic bash in the same turn must not overwrite the rich narrative step.
+  const read = await session.startTool('read', { path: `${defaultCwd}/src/oauth.js` });
+  assertWorkingTitle(session, '排查 OAuth 回调校验');
+  await session.endTool(read);
+
+  const cmd = await session.startTool('bash', { command: 'node scripts/custom-check.js' });
+  assertWorkingTitle(session, '排查 OAuth 回调校验');
+  await session.endTool(cmd);
+});
+
+test('heading-only thinking block promotes cleanly on thinking_end', async () => {
+  const session = await createSession();
+  await session.emit('agent_start');
+  await session.streamUpdate({ type: 'thinking_start', contentIndex: 0 });
+  await session.streamUpdate({ type: 'thinking_delta', contentIndex: 0, delta: '**Deriving perfect squares**' });
+  assert.equal(session.title, '执行中 · 登录修复');
+
+  await session.streamUpdate({
+    type: 'thinking_end',
+    contentIndex: 0,
+    content: '**Deriving perfect squares**',
+  });
+  assertWorkingTitle(session, 'Deriving perfect squares');
+});
+
+test('commentary text phase promotes summary while final_answer does not, and thinking header takes precedence', async () => {
+  const session = await createSession();
+  await session.emit('agent_start');
+
+  const commentarySig = JSON.stringify({ v: 1, id: 'msg_1', phase: 'commentary' });
+  const finalSig = JSON.stringify({ v: 1, id: 'msg_2', phase: 'final_answer' });
+
+  await session.streamUpdate({
+    type: 'text_end',
+    contentIndex: 0,
+    content: '好的，我先检查 `extension.ts` 中的状态流转逻辑。然后再确认测试。',
+    partial: { role: 'assistant', content: [{ type: 'text', text: '', textSignature: commentarySig }] },
+  });
+  assertWorkingTitle(session, '检查 extension.ts 中的状态流转逻辑');
+
+  await session.streamUpdate({
+    type: 'text_end',
+    contentIndex: 1,
+    content: 'All done! Here is the final explanation.',
+    partial: { role: 'assistant', content: [{}, { type: 'text', text: '', textSignature: finalSig }] },
+  });
+  assertWorkingTitle(session, '检查 extension.ts 中的状态流转逻辑');
+
+  // If a thinking bold heading already exists in the same turn, commentary does not replace it.
+  await session.emit('turn_start', { turnIndex: 1, timestamp: 2 });
+  await session.streamUpdate({ type: 'thinking_start', contentIndex: 0 });
+  await session.streamUpdate({ type: 'thinking_delta', contentIndex: 0, delta: '**验证重试恢复路径**\nDetails...' });
+  await session.streamUpdate({ type: 'thinking_end', contentIndex: 0, content: '**验证重试恢复路径**\nDetails...' });
+  assertWorkingTitle(session, '验证重试恢复路径');
+
+  await session.streamUpdate({
+    type: 'text_end',
+    contentIndex: 1,
+    content: 'Let me check something else now.',
+    partial: { role: 'assistant', content: [{}, { type: 'text', text: '', textSignature: commentarySig }] },
+  });
+  assertWorkingTitle(session, '验证重试恢复路径');
+});
+
+test('untagged pre-tool text promotes on toolcall_start while pure final answer text stays quiet', async () => {
+  const session = await createSession();
+  await session.emit('agent_start');
+
+  // Pure final answer without toolcall_start must not hijack title.
+  await session.streamUpdate({ type: 'text_start', contentIndex: 0 });
+  await session.streamUpdate({ type: 'text_delta', contentIndex: 0, delta: 'Here is how the login flow works.' });
+  await session.streamUpdate({ type: 'text_end', contentIndex: 0, content: 'Here is how the login flow works.' });
+  assert.equal(session.title, '执行中 · 登录修复');
+  await session.finish();
+  assert.equal(session.title, '登录修复 · 已完成');
+
+  // Pre-tool narration promotes at toolcall_start.
+  await session.emit('agent_start');
+  await session.streamUpdate({ type: 'text_start', contentIndex: 0 });
+  await session.streamUpdate({ type: 'text_delta', contentIndex: 0, delta: "Let me inspect the OAuth callback handler. I'll read the file now." });
+  await session.streamUpdate({ type: 'toolcall_start', contentIndex: 1 });
+  assertWorkingTitle(session, 'Inspect the OAuth callback handler');
+});
+
+test('plain-prose thinking fallback extracts action intent on toolcall_start and skips meta chatter', async () => {
+  const session = await createSession();
+  await session.emit('agent_start');
+
+  // Meta chatter should be ignored.
+  await session.streamUpdate({ type: 'thinking_start', contentIndex: 0 });
+  await session.streamUpdate({ type: 'thinking_delta', contentIndex: 0, delta: 'The user wants me to inspect the project structure.' });
+  await session.streamUpdate({ type: 'toolcall_start', contentIndex: 1 });
+  assert.equal(session.title, '执行中 · 登录修复');
+
+  // Next turn with clear action intent should promote at toolcall_start.
+  await session.emit('turn_start', { turnIndex: 1, timestamp: 2 });
+  await session.streamUpdate({ type: 'thinking_start', contentIndex: 0 });
+  await session.streamUpdate({ type: 'thinking_delta', contentIndex: 0, delta: '我先查看测试文件中的断言逻辑。' });
+  await session.streamUpdate({ type: 'toolcall_start', contentIndex: 1 });
+  assertWorkingTitle(session, '查看测试文件中的断言逻辑');
+});
+
+test('message_end non-streaming fallback promotes bold heading and pre-tool text', async () => {
+  const session = await createSession();
+  await session.emit('agent_start');
+  await session.assistantEnd('toolUse', [
+    { type: 'thinking', thinking: '**定位会话状态泄漏**\n检查 reset 逻辑。' },
+  ]);
+  assertWorkingTitle(session, '定位会话状态泄漏');
+
+  await session.emit('turn_start', { turnIndex: 1, timestamp: 2 });
+  await session.assistantEnd('toolUse', [
+    { type: 'text', text: 'Next, verify the edge case in unit tests.' },
+  ]);
+  assertWorkingTitle(session, 'Next, verify the edge case in unit tests');
+});
+
+test('multi-turn transitions preserve previous rich title and allow declared tools to advance', async () => {
+  const session = await createSession();
+  await session.emit('agent_start');
+  await session.streamUpdate({ type: 'thinking_start', contentIndex: 0 });
+  await session.streamUpdate({ type: 'thinking_delta', contentIndex: 0, delta: '**修复鉴权中间件**\nDetails' });
+  await session.streamUpdate({ type: 'thinking_end', contentIndex: 0, content: '**修复鉴权中间件**\nDetails' });
+  assertWorkingTitle(session, '修复鉴权中间件');
+
+  // Starting next turn must not flash back to 执行中.
+  await session.emit('turn_start', { turnIndex: 1, timestamp: 2 });
+  await session.emit('message_start', { message: { role: 'assistant', content: [] } });
+  assertWorkingTitle(session, '修复鉴权中间件');
+
+  // Silent generic bash or read-only tool in next turn must not downgrade tier-2 narrative.
+  const silentRead = await session.startTool('read', { path: `${defaultCwd}/src/index.ts` });
+  assertWorkingTitle(session, '修复鉴权中间件');
+  await session.endTool(silentRead);
+
+  const silentBash = await session.startTool('bash', { command: 'node scripts/custom.js' });
+  assertWorkingTitle(session, '修复鉴权中间件');
+  await session.endTool(silentBash);
+
+  // Explicit declared tool (e.g. bash description or update_plan) DOES advance the title.
+  const planTool = await session.startTool('update_plan', {
+    plan: [
+      { step: '分析问题', status: 'completed' },
+      { step: '补齐边界测试', status: 'in_progress' },
+    ],
+  });
+  assertWorkingTitle(session, '补齐边界测试');
+  await session.endTool(planTool);
+
+  const todoTool = await session.startTool('TodoWrite', {
+    todos: [
+      { content: 'Run full check', activeForm: '校验完整回归测试', status: 'in_progress' },
+    ],
+  });
+  assertWorkingTitle(session, '校验完整回归测试');
+  await session.endTool(todoTool);
+
+  // Plan tool with no in_progress item is ignored without overwriting title.
+  const donePlan = await session.startTool('update_plan', {
+    plan: [{ step: '全部完成', status: 'completed' }],
+  });
+  assertWorkingTitle(session, '校验完整回归测试');
+  await session.endTool(donePlan);
+
+  const describedBash = await session.startTool('bash', {
+    command: 'node scripts/verify.js',
+    description: '执行回归校验脚本',
+  });
+  assertWorkingTitle(session, '执行回归校验脚本');
+  await session.endTool(describedBash);
+});
+
+test('expanded shell classification and grep safe pattern fallback work in zh and en without leaking paths', async () => {
+  const session = await createSession();
+  await session.emit('agent_start');
+
+  const casesZh = [
+    ['npx tsc --noEmit', '类型检查'],
+    ['npm run build', '构建项目'],
+    ['npx eslint src/', '代码检查'],
+    ['npm install zod', '安装依赖'],
+    ['git commit -m "secret message"', '提交代码改动'],
+    ['git push origin main', '推送代码'],
+    ['rg "token" src/', '搜索代码'],
+    ['gh pr view 42', '处理 PR'],
+    ['cd repo && git status && npm run build', '构建项目'],
+  ] as const;
+
+  for (const [command, expected] of casesZh) {
+    const call = await session.startTool('bash', { command });
+    assertWorkingTitle(session, expected);
+    await session.endTool(call);
+  }
+
+  const grepWithSymbol = await session.startTool('grep', { pattern: 'describeStep' });
+  assertWorkingTitle(session, '搜索 describeStep');
+  await session.endTool(grepWithSymbol);
+
+  const grepWithRegexSecret = await session.startTool('grep', { pattern: 'token=(secret|123)' });
+  assertWorkingTitle(session, '查找文件');
+  assert.doesNotMatch(session.title ?? '', /secret|123/u);
+  await session.endTool(grepWithRegexSecret);
+
+  await session.runCommand('tt', 'en');
+  const buildEn = await session.startTool('bash', { command: 'pnpm build' });
+  assertWorkingTitle(session, 'Building project');
+  await session.endTool(buildEn);
+
+  for (const title of session.titles) {
+    assert.doesNotMatch(title, /zod|origin|secret message|token=/u);
+  }
+});
+
+test('unnamed session upgrades firstStep to rich narrative and settles under it', async () => {
+  const session = await createSession({ name: undefined });
+  await session.emit('agent_start');
+
+  const read = await session.startTool('read', { path: `${defaultCwd}/src/a.js` });
+  await session.endTool(read);
+  assert.equal(session.title, '检查 a.js · pi-tt');
+
+  const build = await session.startTool('bash', { command: 'npm run build' });
+  await session.endTool(build);
+  assert.equal(session.title, '构建项目 · pi-tt');
+
+  await session.emit('turn_start', { turnIndex: 1, timestamp: 2 });
+  await session.streamUpdate({ type: 'thinking_start', contentIndex: 0 });
+  await session.streamUpdate({ type: 'thinking_delta', contentIndex: 0, delta: '**重构会话标题提取**\nMore details' });
+  await session.streamUpdate({ type: 'thinking_end', contentIndex: 0, content: '**重构会话标题提取**\nMore details' });
+  assert.equal(session.title, '重构会话标题提取 · pi-tt');
+
+  await session.finish();
+  assert.equal(session.title, '重构会话标题提取 · 已完成');
 });

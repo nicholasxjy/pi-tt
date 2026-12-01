@@ -8,6 +8,8 @@ import type {
 type Locale = 'zh' | 'en';
 type RunOutcome = 'completed' | 'aborted' | 'error';
 type ResultKey = '' | RunOutcome;
+type StepTier = 0 | 1 | 2;
+type TextPhase = 'commentary' | 'final_answer';
 type FileAction = readonly [verb: string, group: string, substantive: boolean];
 
 interface MessageBundle {
@@ -18,6 +20,23 @@ interface MessageBundle {
   readonly aborted: string;
   readonly error: string;
   readonly gitInspect: string;
+  readonly gitCommit: string;
+  readonly gitPush: string;
+  readonly gitPull: string;
+  readonly gitBranch: string;
+  readonly gitMerge: string;
+  readonly gitUpdate: string;
+  readonly typecheck: string;
+  readonly lint: string;
+  readonly build: string;
+  readonly installDeps: string;
+  readonly searchCode: string;
+  readonly inspectFiles: string;
+  readonly ghPr: string;
+  readonly ghIssue: string;
+  readonly ghCi: string;
+  readonly container: string;
+  readonly startServer: string;
   readonly runTest: string;
   readonly runCommand: string;
   readonly loadTools: string;
@@ -31,12 +50,14 @@ interface StepInfo {
   readonly group: string;
   readonly declared?: boolean;
   readonly substantive: boolean;
+  readonly tier: StepTier;
+  readonly generic?: boolean;
 }
 
 interface FirstStepSnapshot {
   readonly label: string;
   readonly callId: string;
-  readonly substantive: boolean;
+  readonly tier: StepTier;
 }
 
 interface ActiveCallEntry {
@@ -44,6 +65,24 @@ interface ActiveCallEntry {
   readonly prevStep: StepInfo | undefined;
   readonly prevFirstStep: FirstStepSnapshot;
   readonly updatedTitle: boolean;
+}
+
+interface ThinkingBlockBuffer {
+  head: string;
+  tail: string;
+}
+
+interface TextBlockBuffer {
+  text: string;
+  phase?: TextPhase;
+}
+
+interface TurnState {
+  readonly thinkingBlocks: Map<number, ThinkingBlockBuffer>;
+  readonly textBlocks: Map<number, TextBlockBuffer>;
+  hasReasoningHeader: boolean;
+  hasCommentary: boolean;
+  hasTurnNarrative: boolean;
 }
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -57,6 +96,23 @@ const MESSAGES = {
     aborted: '已中断',
     error: '失败',
     gitInspect: '检查代码改动',
+    gitCommit: '提交代码改动',
+    gitPush: '推送代码',
+    gitPull: '拉取代码更新',
+    gitBranch: '切换分支',
+    gitMerge: '合并代码改动',
+    gitUpdate: '整理代码改动',
+    typecheck: '类型检查',
+    lint: '代码检查',
+    build: '构建项目',
+    installDeps: '安装依赖',
+    searchCode: '搜索代码',
+    inspectFiles: '查看文件',
+    ghPr: '处理 PR',
+    ghIssue: '查看 Issue',
+    ghCi: '检查 CI 状态',
+    container: '操作容器环境',
+    startServer: '启动服务',
     runTest: '运行测试',
     runCommand: '运行命令',
     loadTools: '加载工具',
@@ -79,6 +135,23 @@ const MESSAGES = {
     aborted: 'Aborted',
     error: 'Failed',
     gitInspect: 'Inspecting git changes',
+    gitCommit: 'Committing changes',
+    gitPush: 'Pushing changes',
+    gitPull: 'Pulling updates',
+    gitBranch: 'Switching branch',
+    gitMerge: 'Merging changes',
+    gitUpdate: 'Updating git state',
+    typecheck: 'Type checking',
+    lint: 'Linting code',
+    build: 'Building project',
+    installDeps: 'Installing dependencies',
+    searchCode: 'Searching code',
+    inspectFiles: 'Inspecting files',
+    ghPr: 'Managing PR',
+    ghIssue: 'Checking issues',
+    ghCi: 'Checking CI status',
+    container: 'Managing containers',
+    startServer: 'Starting server',
     runTest: 'Running tests',
     runCommand: 'Running command',
     loadTools: 'Loading tools',
@@ -97,10 +170,47 @@ const MESSAGES = {
 
 const CD_PREFIX_RE = /^cd\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*(?:&&|;)\s*/u;
 const ENV_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)\s+/u;
-const GIT_INSPECT_RE =
-  /^git(?:\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)|--no-pager|--git-dir=\S+|--work-tree=\S+))*\s+(?:diff|status|show|log)\b/u;
+const SHELL_NOOP_RE = /^(?:cd|mkdir|echo|printf|true|export|set|unset)(?:\s|$)/u;
+const GIT_PREFIX = String.raw`git(?:\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)|--no-pager|--git-dir=\S+|--work-tree=\S+))*`;
+const GIT_INSPECT_RE = new RegExp(`^${GIT_PREFIX}\\s+(?:diff|status|show|log|blame)\\b`, 'u');
+const GIT_COMMIT_RE = new RegExp(`^${GIT_PREFIX}\\s+commit\\b`, 'u');
+const GIT_PUSH_RE = new RegExp(`^${GIT_PREFIX}\\s+push\\b`, 'u');
+const GIT_PULL_RE = new RegExp(`^${GIT_PREFIX}\\s+(?:pull|fetch)\\b`, 'u');
+const GIT_BRANCH_RE = new RegExp(`^${GIT_PREFIX}\\s+(?:checkout|switch|branch)\\b`, 'u');
+const GIT_MERGE_RE = new RegExp(`^${GIT_PREFIX}\\s+(?:merge|rebase|cherry-pick)\\b`, 'u');
+const GIT_UPDATE_RE = new RegExp(`^${GIT_PREFIX}\\s+(?:add|reset|restore|rm|mv|stash|clean)\\b`, 'u');
 const TEST_COMMAND_RE =
   /^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:[:\s-]|$)|node\s+--test(?:\s|$)|(?:npx|pnpx|bunx)\s+(?:vitest|jest|mocha|ava|tap|playwright|cypress)(?:\s|$)|(?:vitest|jest|pytest|mocha|ava|rspec|ctest)(?:\s|$)|(?:cargo|go|make|dotnet|mvn|gradle|\.\/gradlew|mix)\s+test(?:\s|$)|zig\s+build\s+test(?:\s|$)|(?:python3?|uv\s+run|poetry\s+run)\s+(?:-m\s+)?(?:pytest|unittest)(?:\s|$))/u;
+const TYPECHECK_COMMAND_RE =
+  /^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:typecheck|type-check|check-types)(?:[:\s-]|$)|(?:npx|pnpx|bunx)\s+tsc(?:\s|$)|tsc(?:\s|$)|mypy(?:\s|$)|pyright(?:\s|$)|cargo\s+check(?:\s|$))/u;
+const LINT_COMMAND_RE =
+  /^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:lint|format|fmt|check)(?:[:\s-]|$)|(?:npx|pnpx|bunx)\s+(?:eslint|prettier|biome|oxlint|stylelint)(?:\s|$)|(?:eslint|prettier|biome|oxlint|ruff|flake8|black|pylint|rubocop)(?:\s|$)|cargo\s+(?:clippy|fmt)(?:\s|$)|gofmt(?:\s|$))/u;
+const BUILD_COMMAND_RE =
+  /^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:build|compile|bundle|type-gen)(?:[:\s-]|$)|(?:npx|pnpx|bunx)\s+(?:vite|webpack|rollup|esbuild|tsup|next|turbo)\s+build(?:\s|$)|(?:cargo|go|make|cmake|gradle|\.\/gradlew|mvn|dotnet|zig)\s+(?:build|compile|package)(?:\s|$)|make(?:\s|$))/u;
+const INSTALL_DEPS_RE =
+  /^(?:(?:npm|pnpm|yarn|bun)\s+(?:install|i|add|ci|remove|uninstall|update)(?:\s|$)|(?:pip|pip3|uv\s+pip|poetry)\s+(?:install|add|sync)(?:\s|$)|uv\s+sync(?:\s|$)|cargo\s+(?:add|update|fetch)(?:\s|$)|brew\s+(?:install|upgrade)(?:\s|$))/u;
+const SEARCH_CODE_RE = /^(?:rg|grep|egrep|fgrep|ag|ack|git\s+grep)(?:\s|$)/u;
+const INSPECT_FILES_RE = /^(?:ls|ll|la|fd|find|tree|cat|head|tail|bat|less|wc|stat|file|pwd|which)(?:\s|$)/u;
+const GH_PR_RE = /^gh\s+pr\b/u;
+const GH_ISSUE_RE = /^gh\s+issue\b/u;
+const GH_CI_RE = /^gh\s+(?:run|workflow)\b/u;
+const CONTAINER_RE = /^(?:docker(?:\s+compose)?|podman|kubectl|helm)(?:\s|$)/u;
+const SERVER_COMMAND_RE =
+  /^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start|serve|preview)(?:[:\s-]|$)|(?:npx|pnpx|bunx)\s+(?:vite|next|astro|nuxt)(?:\s+(?:dev|start|preview))?(?:\s|$)|uvicorn(?:\s|$)|gunicorn(?:\s|$))/u;
+
+const TRIVIAL_SUMMARY_RE =
+  /^(?:note|tip|warning|important|wait|okay|ok|hmm|thought|thinking|summary|update|result|answer|plan|注意|提示|总结|思考|计划)$/iu;
+const BOLD_HEADING_RE = /(?:^|\n)[ \t]*(?:#{1,6}[ \t]+)?\*\*([^*\n]+?)\*\*/gu;
+const THINKING_INTENT_PREFIX_RE =
+  /^(?:let\s+me|let's|i['’]ll|i\s+will|i\s+need\s+to|i\s+should|i['’]m\s+going\s+to|now\s+let\s+me|first,\s+let\s+me|我先|先|接下来(?:我来|需要)?|下面(?:我先|来)?|需要)\s*/iu;
+const CONVERSATIONAL_LEAD_RE =
+  /^(?:好的[，,。]?\s*|我先\s*|接下来(?:我来)?\s*|下面(?:我先)?\s*|先\s*|first,\s*|now\s+|i['’]ll\s+|i\s+will\s+|i['’]m\s+going\s+to\s+|let\s+me\s+|let's\s+)/iu;
+const TRIVIAL_INTENT_RE = /^(?:see|think|check|look|try|看看|想想|看一下|试试)$/iu;
+const SAFE_SEARCH_PATTERN_RE = /^[A-Za-z0-9_.-]{2,28}$/u;
+const THINKING_HEAD_LIMIT = 512;
+const THINKING_TAIL_LIMIT = 4096;
+const THINKING_TAIL_TRIM = 2048;
+const TEXT_BUFFER_LIMIT = 512;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -112,6 +222,12 @@ function normalizeLang(value: unknown): Locale | undefined {
   if (normalized === 'zh' || normalized.startsWith('zh-') || normalized.startsWith('zh_')) return 'zh';
   if (normalized === 'en' || normalized.startsWith('en-') || normalized.startsWith('en_')) return 'en';
   return undefined;
+}
+
+function graphemeLength(text: string): number {
+  let count = 0;
+  for (const _ of graphemeSegmenter.segment(text)) count++;
+  return count;
 }
 
 function shortText(value: unknown, limit = 48): string {
@@ -131,6 +247,124 @@ function basename(value: unknown): string {
   return shortText(name, 30);
 }
 
+function trimAtClauseBoundary(text: string, limit = 48): string {
+  if (graphemeLength(text) <= limit) return text;
+  const separators = ['，', '；', '; ', ' — ', ', '];
+  let bestPrefix = '';
+  let bestLen = 0;
+  for (const sep of separators) {
+    let idx = text.indexOf(sep);
+    while (idx !== -1) {
+      const candidate = text.slice(0, idx).trim();
+      const len = graphemeLength(candidate);
+      if (len >= 8 && len <= limit && len > bestLen) {
+        bestPrefix = candidate;
+        bestLen = len;
+      }
+      idx = text.indexOf(sep, idx + sep.length);
+    }
+  }
+  return bestPrefix || shortText(text, limit);
+}
+
+function cleanSummaryText(value: string, limit = 48): string {
+  let text = value
+    .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
+    .replace(/`([^`\n]+)`/gu, '$1')
+    .replace(/\*\*([^*\n]+)\*\*/gu, '$1')
+    .replace(/__([^_\n]+)__/gu, '$1')
+    .replace(/(^|\s)\*([^*\n]+)\*(?=\s|$)/gu, '$1$2')
+    .trim();
+  text = text
+    .replace(/^(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+)+/u, '')
+    .replace(/[:：.。…;；,，—-]+$/u, '')
+    .trim();
+  const cleaned = shortText(trimAtClauseBoundary(text, limit), limit);
+  if (graphemeLength(cleaned) < 2 || TRIVIAL_SUMMARY_RE.test(cleaned)) return '';
+  return cleaned;
+}
+
+function extractLatestThinkingHeader(text: string, finalized: boolean): string {
+  let latest = '';
+  BOLD_HEADING_RE.lastIndex = 0;
+  for (const match of text.matchAll(BOLD_HEADING_RE)) {
+    const raw = match[1] ?? '';
+    const matchEnd = (match.index ?? 0) + match[0].length;
+    const rest = text.slice(matchEnd);
+    const hasCompletedLine = /^[ \t]*[:：]?[ \t]*\n/u.test(rest);
+    const hasInlineColonBody =
+      /^[ \t]*[:：][ \t]+/u.test(rest) ||
+      (/[：:]$/u.test(raw.trimEnd()) && /^[ \t]+/u.test(rest));
+    const isFinalizedTail = finalized && /^[ \t]*[:：]?[ \t]*$/u.test(rest);
+    if (!hasCompletedLine && !hasInlineColonBody && !isFinalizedTail) continue;
+    const cleaned = cleanSummaryText(raw);
+    if (cleaned) latest = cleaned;
+  }
+  return latest;
+}
+
+function extractFirstSentence(text: string): string {
+  const lines = text.split(/\r?\n/u);
+  let firstLine = '';
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) return '';
+    firstLine = trimmed;
+    break;
+  }
+  if (!firstLine) return '';
+  const match = /[。！？]|[.!?](?=\s|$)/u.exec(firstLine);
+  return match ? firstLine.slice(0, match.index).trim() : firstLine;
+}
+
+function stripConversationalLeadIn(text: string): string {
+  const stripped = text.replace(CONVERSATIONAL_LEAD_RE, '').trim();
+  if (!stripped || stripped === text.trim() || graphemeLength(stripped) < 3) return text;
+  return /^[a-z]/u.test(stripped) ? `${stripped.charAt(0).toUpperCase()}${stripped.slice(1)}` : stripped;
+}
+
+function extractCommentarySummary(text: string): string {
+  const header = extractLatestThinkingHeader(text, true);
+  if (header) return header;
+  const first = extractFirstSentence(text);
+  if (!first) return '';
+  return cleanSummaryText(stripConversationalLeadIn(first));
+}
+
+function extractThinkingIntentFallback(head: string): string {
+  const first = extractFirstSentence(head);
+  if (!first) return '';
+  const match = THINKING_INTENT_PREFIX_RE.exec(first);
+  if (!match) return '';
+  const remainder = first.slice(match[0].length).trim();
+  const normalized = /^[a-z]/u.test(remainder)
+    ? `${remainder.charAt(0).toUpperCase()}${remainder.slice(1)}`
+    : remainder;
+  const cleaned = cleanSummaryText(normalized);
+  if (graphemeLength(cleaned) < 3 || TRIVIAL_INTENT_RE.test(cleaned)) return '';
+  return cleaned;
+}
+
+function parseTextPhase(signature: unknown): TextPhase | undefined {
+  if (typeof signature !== 'string' || !signature.startsWith('{')) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(signature);
+    if (isRecord(parsed) && (parsed.phase === 'commentary' || parsed.phase === 'final_answer')) {
+      return parsed.phase;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function safeSearchPattern(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  return SAFE_SEARCH_PATTERN_RE.test(trimmed) ? trimmed : '';
+}
+
 function normalizeShellCommand(raw: string): string {
   let command = raw.trimStart();
   while (command) {
@@ -144,36 +378,195 @@ function normalizeShellCommand(raw: string): string {
       command = afterEnv.trimStart();
       continue;
     }
+    if (/^(?:export|set)\s+[A-Za-z_][A-Za-z0-9_]*=/u.test(command)) {
+      const spaceIdx = command.indexOf(' ');
+      if (spaceIdx === -1) break;
+      command = command.slice(spaceIdx + 1).trimStart();
+      continue;
+    }
     break;
   }
   return command;
 }
 
+function splitShellSegments(raw: string): string[] {
+  const segments: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | undefined;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw.charAt(i);
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      current += ch;
+      quote = ch;
+      continue;
+    }
+    if (ch === ';' || ch === '\n') {
+      if (current.trim()) segments.push(current.trim());
+      current = '';
+      continue;
+    }
+    if ((ch === '&' || ch === '|') && raw.charAt(i + 1) === ch) {
+      if (current.trim()) segments.push(current.trim());
+      current = '';
+      i++;
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) segments.push(current.trim());
+  return segments;
+}
+
+function firstPipelineCommand(segment: string): string {
+  let quote: '"' | "'" | undefined;
+  let escaped = false;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment.charAt(i);
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '|' && segment.charAt(i + 1) !== '|') {
+      return segment.slice(0, i).trim();
+    }
+  }
+  return segment.trim();
+}
+
+function classifySingleShellCommand(command: string, msg: MessageBundle): StepInfo | undefined {
+  if (!command || SHELL_NOOP_RE.test(command)) return undefined;
+  if (GIT_INSPECT_RE.test(command)) return { label: msg.gitInspect, group: msg.gitInspect, substantive: false, tier: 0 };
+  if (GIT_COMMIT_RE.test(command)) return { label: msg.gitCommit, group: msg.gitCommit, substantive: true, tier: 1 };
+  if (GIT_PUSH_RE.test(command)) return { label: msg.gitPush, group: msg.gitPush, substantive: true, tier: 1 };
+  if (GIT_PULL_RE.test(command)) return { label: msg.gitPull, group: msg.gitPull, substantive: true, tier: 1 };
+  if (GIT_BRANCH_RE.test(command)) return { label: msg.gitBranch, group: msg.gitBranch, substantive: true, tier: 1 };
+  if (GIT_MERGE_RE.test(command)) return { label: msg.gitMerge, group: msg.gitMerge, substantive: true, tier: 1 };
+  if (GIT_UPDATE_RE.test(command)) return { label: msg.gitUpdate, group: msg.gitUpdate, substantive: true, tier: 1 };
+  if (TEST_COMMAND_RE.test(command)) return { label: msg.runTest, group: msg.runTest, substantive: true, tier: 1 };
+  if (TYPECHECK_COMMAND_RE.test(command)) return { label: msg.typecheck, group: msg.typecheck, substantive: true, tier: 1 };
+  if (LINT_COMMAND_RE.test(command)) return { label: msg.lint, group: msg.lint, substantive: true, tier: 1 };
+  if (BUILD_COMMAND_RE.test(command)) return { label: msg.build, group: msg.build, substantive: true, tier: 1 };
+  if (INSTALL_DEPS_RE.test(command)) return { label: msg.installDeps, group: msg.installDeps, substantive: true, tier: 1 };
+  if (GH_PR_RE.test(command)) return { label: msg.ghPr, group: msg.ghPr, substantive: true, tier: 1 };
+  if (GH_ISSUE_RE.test(command)) return { label: msg.ghIssue, group: msg.ghIssue, substantive: false, tier: 0 };
+  if (GH_CI_RE.test(command)) return { label: msg.ghCi, group: msg.ghCi, substantive: false, tier: 0 };
+  if (CONTAINER_RE.test(command)) return { label: msg.container, group: msg.container, substantive: true, tier: 1 };
+  if (SERVER_COMMAND_RE.test(command)) return { label: msg.startServer, group: msg.startServer, substantive: true, tier: 1 };
+  if (SEARCH_CODE_RE.test(command)) return { label: msg.searchCode, group: msg.searchCode, substantive: false, tier: 0 };
+  if (INSPECT_FILES_RE.test(command)) return { label: msg.inspectFiles, group: msg.inspectFiles, substantive: false, tier: 0 };
+  return { label: msg.runCommand, group: msg.runCommand, substantive: true, tier: 1, generic: true };
+}
+
+function describeShellCommand(raw: string, msg: MessageBundle): StepInfo {
+  const segments = splitShellSegments(raw);
+  let chosen: StepInfo | undefined;
+  for (const segment of segments) {
+    const command = normalizeShellCommand(firstPipelineCommand(segment));
+    const classified = classifySingleShellCommand(command, msg);
+    if (!classified) continue;
+    if (!chosen || classified.substantive || !chosen.substantive) {
+      if (!(chosen && !chosen.generic && classified.generic && !classified.substantive)) {
+        chosen = classified;
+      }
+    }
+  }
+  return chosen ?? { label: msg.runCommand, group: msg.runCommand, substantive: true, tier: 1, generic: true };
+}
+
+function extractActivePlanStep(record: Record<string, unknown> | undefined): { isPlanTool: boolean; label: string } {
+  const items = Array.isArray(record?.plan) ? record.plan : Array.isArray(record?.todos) ? record.todos : undefined;
+  if (!items) return { isPlanTool: true, label: '' };
+  for (const item of items) {
+    if (!isRecord(item) || item.status !== 'in_progress') continue;
+    const raw =
+      typeof item.activeForm === 'string'
+        ? item.activeForm
+        : typeof item.step === 'string'
+          ? item.step
+          : typeof item.content === 'string'
+            ? item.content
+            : typeof item.title === 'string'
+              ? item.title
+              : '';
+    const cleaned = cleanSummaryText(raw);
+    if (cleaned) return { isPlanTool: true, label: cleaned };
+  }
+  return { isPlanTool: true, label: '' };
+}
+
 function describeStep(name: string, args: unknown, msg: MessageBundle): StepInfo | undefined {
   const record = isRecord(args) ? args : undefined;
   const display = isRecord(record?.display) ? record.display : undefined;
+  const lowerName = name.toLowerCase();
+  const isDescriptionTool =
+    lowerName === 'agent' ||
+    lowerName === 'subagent' ||
+    lowerName === 'task' ||
+    lowerName === 'bash' ||
+    lowerName === 'powershell';
   const declared =
     shortText(record?.displaySummary) ||
     shortText(display?.name) ||
-    (name === 'Agent' ? shortText(record?.description) : '');
+    (isDescriptionTool ? cleanSummaryText(typeof record?.description === 'string' ? record.description : '') : '');
   const action = msg.fileActions.get(name);
-  if (declared) return { label: declared, group: action?.[1] ?? name, declared: true, substantive: true };
+  if (declared) {
+    return { label: declared, group: action?.[1] ?? name, declared: true, substantive: true, tier: 2 };
+  }
+  if (lowerName === 'update_plan' || lowerName === 'todowrite' || lowerName === 'todo_write') {
+    const plan = extractActivePlanStep(record);
+    if (!plan.label) return undefined;
+    return { label: plan.label, group: 'plan', declared: true, substantive: true, tier: 2 };
+  }
   if (action) {
-    const subject = basename(record?.path);
     const [verb, group, substantive] = action;
-    return { label: subject ? `${verb} ${subject}` : group, group, substantive };
+    let subject = basename(record?.path);
+    if (!subject && name === 'grep') {
+      subject = safeSearchPattern(record?.pattern);
+    }
+    return { label: subject ? `${verb} ${subject}` : group, group, substantive, tier: substantive ? 1 : 0 };
   }
   // Unlabelled wrappers emit their own child execution events.
   if (name === 'codemode' || name === 'multi_tool_use.parallel') return undefined;
-  if (name === 'load_tools') return { label: msg.loadTools, group: msg.loadTools, substantive: false };
+  if (name === 'load_tools') return { label: msg.loadTools, group: msg.loadTools, substantive: false, tier: 0 };
   if (name === 'bash' || name === 'powershell') {
-    const command = normalizeShellCommand(typeof record?.command === 'string' ? record.command : '');
-    if (GIT_INSPECT_RE.test(command)) return { label: msg.gitInspect, group: msg.gitInspect, substantive: false };
-    const label = TEST_COMMAND_RE.test(command) ? msg.runTest : msg.runCommand;
-    return { label, group: label, substantive: true };
+    return describeShellCommand(typeof record?.command === 'string' ? record.command : '', msg);
   }
   const label = `${msg.runPrefix} ${shortText(name, 32) || msg.fallbackTool}`;
-  return { label, group: label, substantive: true };
+  return { label, group: label, substantive: true, tier: 1, generic: true };
+}
+
+function readContentBlock(container: unknown, index: number): Record<string, unknown> | undefined {
+  if (!isRecord(container) || !Array.isArray(container.content)) return undefined;
+  const block: unknown = container.content[index];
+  return isRecord(block) ? block : undefined;
 }
 
 export default function install(pi: ExtensionAPI): void {
@@ -188,13 +581,28 @@ export default function install(pi: ExtensionAPI): void {
   let resultKey: ResultKey = '';
   let firstStep = '';
   let firstStepCallId = '';
-  let firstStepSubstantive = false;
+  let firstStepTier: StepTier = 0;
   let step: StepInfo | undefined;
   let lastTitle = '';
   const activeCalls = new Map<string, ActiveCallEntry>();
   const namedCalls = new Set<string>();
+  const turnState: TurnState = {
+    thinkingBlocks: new Map(),
+    textBlocks: new Map(),
+    hasReasoningHeader: false,
+    hasCommentary: false,
+    hasTurnNarrative: false,
+  };
 
   const canRender = (ctx: ExtensionContext | undefined): ctx is ExtensionContext => Boolean(enabled && ctx?.hasUI);
+
+  function resetTurnState(): void {
+    turnState.thinkingBlocks.clear();
+    turnState.textBlocks.clear();
+    turnState.hasReasoningHeader = false;
+    turnState.hasCommentary = false;
+    turnState.hasTurnNarrative = false;
+  }
 
   function defaultTitle(ctx: ExtensionContext): string {
     const project = basename(ctx.cwd) || 'Pi';
@@ -226,6 +634,80 @@ export default function install(pi: ExtensionAPI): void {
     lastTitle = title;
   }
 
+  function applyNarrativeStep(label: string, ctx: ExtensionContext): void {
+    step = { label, group: 'narrative', substantive: true, tier: 2 };
+    if (!firstStep || 2 > firstStepTier) {
+      firstStep = label;
+      firstStepCallId = '';
+      firstStepTier = 2;
+    }
+    render(ctx);
+  }
+
+  function promoteTurnText(ctx: ExtensionContext, allowUntagged: boolean): boolean {
+    if (turnState.hasReasoningHeader || turnState.hasCommentary) return false;
+    const indices = Array.from(turnState.textBlocks.keys()).sort((a, b) => b - a);
+    for (const index of indices) {
+      const block = turnState.textBlocks.get(index);
+      if (!block) continue;
+      if (block.phase === 'final_answer') continue;
+      if (!allowUntagged && block.phase !== 'commentary') continue;
+      const summary = extractCommentarySummary(block.text);
+      if (!summary) continue;
+      turnState.hasCommentary = true;
+      turnState.hasTurnNarrative = true;
+      applyNarrativeStep(summary, ctx);
+      return true;
+    }
+    return false;
+  }
+
+  function promoteThinkingIntent(ctx: ExtensionContext): boolean {
+    if (turnState.hasTurnNarrative) return false;
+    const indices = Array.from(turnState.thinkingBlocks.keys()).sort((a, b) => a - b);
+    for (const index of indices) {
+      const block = turnState.thinkingBlocks.get(index);
+      if (!block) continue;
+      const summary = extractThinkingIntentFallback(block.head);
+      if (!summary) continue;
+      turnState.hasTurnNarrative = true;
+      applyNarrativeStep(summary, ctx);
+      return true;
+    }
+    return false;
+  }
+
+  function appendThinkingDelta(index: number, delta: string): ThinkingBlockBuffer {
+    let buffer = turnState.thinkingBlocks.get(index);
+    if (!buffer) {
+      buffer = { head: '', tail: '' };
+      turnState.thinkingBlocks.set(index, buffer);
+    }
+    if (buffer.head.length < THINKING_HEAD_LIMIT) {
+      buffer.head += delta.slice(0, THINKING_HEAD_LIMIT - buffer.head.length);
+    }
+    buffer.tail += delta;
+    if (buffer.tail.length > THINKING_TAIL_LIMIT) {
+      const sliceFrom = buffer.tail.length - THINKING_TAIL_TRIM;
+      const nl = buffer.tail.indexOf('\n', sliceFrom);
+      buffer.tail = nl !== -1 ? buffer.tail.slice(nl + 1) : buffer.tail.slice(sliceFrom);
+    }
+    return buffer;
+  }
+
+  function appendTextDelta(index: number, delta: string, phase: TextPhase | undefined): TextBlockBuffer {
+    let buffer = turnState.textBlocks.get(index);
+    if (!buffer) {
+      buffer = { text: '' };
+      turnState.textBlocks.set(index, buffer);
+    }
+    if (phase) buffer.phase = phase;
+    if (buffer.text.length < TEXT_BUFFER_LIMIT) {
+      buffer.text += delta.slice(0, TEXT_BUFFER_LIMIT - buffer.text.length);
+    }
+    return buffer;
+  }
+
   function reset(): void {
     running = false;
     waiting = false;
@@ -234,11 +716,12 @@ export default function install(pi: ExtensionAPI): void {
     resultKey = '';
     firstStep = '';
     firstStepCallId = '';
-    firstStepSubstantive = false;
+    firstStepTier = 0;
     step = undefined;
     lastTitle = '';
     activeCalls.clear();
     namedCalls.clear();
+    resetTurnState();
   }
 
   if (typeof pi.registerFlag === 'function') {
@@ -327,22 +810,164 @@ export default function install(pi: ExtensionAPI): void {
     if (!running) {
       firstStep = '';
       firstStepCallId = '';
-      firstStepSubstantive = false;
+      firstStepTier = 0;
       resultKey = '';
       step = undefined;
       activeCalls.clear();
       namedCalls.clear();
+      resetTurnState();
     }
     running = true;
     runOutcome = 'completed';
     render(ctx);
   });
 
-  pi.on('message_end', (event) => {
+  pi.on('turn_start', () => {
+    if (!running) return;
+    resetTurnState();
+  });
+
+  pi.on('message_start', (event) => {
+    if (!running) return;
+    if (event?.message?.role === 'assistant') resetTurnState();
+  });
+
+  pi.on('message_update', (event, ctx) => {
+    if (!running || !canRender(ctx)) return;
+    const sub = event?.assistantMessageEvent;
+    if (!isRecord(sub) || typeof sub.type !== 'string') return;
+    const index = typeof sub.contentIndex === 'number' ? sub.contentIndex : 0;
+
+    if (sub.type === 'thinking_start') {
+      if (!turnState.thinkingBlocks.has(index)) {
+        turnState.thinkingBlocks.set(index, { head: '', tail: '' });
+      }
+      return;
+    }
+    if (sub.type === 'thinking_delta') {
+      const delta = typeof sub.delta === 'string' ? sub.delta : '';
+      if (!delta) return;
+      const buffer = appendThinkingDelta(index, delta);
+      const header = extractLatestThinkingHeader(buffer.tail, false);
+      if (header) {
+        turnState.hasReasoningHeader = true;
+        turnState.hasTurnNarrative = true;
+        applyNarrativeStep(header, ctx);
+      }
+      return;
+    }
+    if (sub.type === 'thinking_end') {
+      const fullContent = typeof sub.content === 'string' ? sub.content : '';
+      let buffer = turnState.thinkingBlocks.get(index);
+      if (!buffer) {
+        buffer = { head: fullContent.slice(0, THINKING_HEAD_LIMIT), tail: '' };
+        turnState.thinkingBlocks.set(index, buffer);
+      } else if (!buffer.head && fullContent) {
+        buffer.head = fullContent.slice(0, THINKING_HEAD_LIMIT);
+      }
+      const source = fullContent || buffer.tail;
+      const header = extractLatestThinkingHeader(source, true);
+      if (header) {
+        turnState.hasReasoningHeader = true;
+        turnState.hasTurnNarrative = true;
+        applyNarrativeStep(header, ctx);
+      }
+      return;
+    }
+
+    const blockRecord =
+      readContentBlock(sub.partial, index) ?? readContentBlock(event.message, index);
+    const phase = parseTextPhase(blockRecord?.textSignature);
+
+    if (sub.type === 'text_start') {
+      if (!turnState.textBlocks.has(index)) {
+        turnState.textBlocks.set(index, { text: '', phase });
+      } else if (phase) {
+        const existing = turnState.textBlocks.get(index);
+        if (existing) existing.phase = phase;
+      }
+      return;
+    }
+    if (sub.type === 'text_delta') {
+      const delta = typeof sub.delta === 'string' ? sub.delta : '';
+      if (!delta) return;
+      appendTextDelta(index, delta, phase);
+      return;
+    }
+    if (sub.type === 'text_end') {
+      const fullContent = typeof sub.content === 'string' ? sub.content : '';
+      let buffer = turnState.textBlocks.get(index);
+      if (!buffer) {
+        buffer = { text: fullContent.slice(0, TEXT_BUFFER_LIMIT), phase };
+        turnState.textBlocks.set(index, buffer);
+      } else {
+        if (phase) buffer.phase = phase;
+        if (!buffer.text && fullContent) {
+          buffer.text = fullContent.slice(0, TEXT_BUFFER_LIMIT);
+        }
+      }
+      if (buffer.phase === 'commentary' && !turnState.hasReasoningHeader) {
+        const summary = extractCommentarySummary(buffer.text);
+        if (summary) {
+          turnState.hasCommentary = true;
+          turnState.hasTurnNarrative = true;
+          applyNarrativeStep(summary, ctx);
+        }
+      }
+      return;
+    }
+    if (sub.type === 'toolcall_start') {
+      if (!promoteTurnText(ctx, true)) {
+        promoteThinkingIntent(ctx);
+      }
+    }
+  });
+
+  pi.on('message_end', (event, ctx) => {
     if (!running) return;
     const message = event?.message;
     if (!message || message.role !== 'assistant') return;
     runOutcome = message.stopReason === 'error' ? 'error' : message.stopReason === 'aborted' ? 'aborted' : 'completed';
+
+    if (!canRender(ctx) || !Array.isArray(message.content)) return;
+    if (!turnState.hasReasoningHeader) {
+      let header = '';
+      for (const block of message.content) {
+        if (isRecord(block) && block.type === 'thinking' && typeof block.thinking === 'string') {
+          const found = extractLatestThinkingHeader(block.thinking, true);
+          if (found) header = found;
+        }
+      }
+      if (header) {
+        turnState.hasReasoningHeader = true;
+        turnState.hasTurnNarrative = true;
+        applyNarrativeStep(header, ctx);
+        return;
+      }
+    }
+    if (message.stopReason === 'toolUse' && !turnState.hasTurnNarrative) {
+      for (let i = message.content.length - 1; i >= 0; i--) {
+        const block: unknown = message.content[i];
+        if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string') continue;
+        if (parseTextPhase(block.textSignature) === 'final_answer') continue;
+        const summary = extractCommentarySummary(block.text);
+        if (summary) {
+          turnState.hasCommentary = true;
+          turnState.hasTurnNarrative = true;
+          applyNarrativeStep(summary, ctx);
+          return;
+        }
+      }
+      for (const block of message.content) {
+        if (!isRecord(block) || block.type !== 'thinking' || typeof block.thinking !== 'string') continue;
+        const summary = extractThinkingIntentFallback(block.thinking.slice(0, THINKING_HEAD_LIMIT));
+        if (summary) {
+          turnState.hasTurnNarrative = true;
+          applyNarrativeStep(summary, ctx);
+          return;
+        }
+      }
+    }
   });
 
   pi.on('tool_execution_start', (event, ctx) => {
@@ -358,15 +983,26 @@ export default function install(pi: ExtensionAPI): void {
     const prevFirstStep: FirstStepSnapshot = {
       label: firstStep,
       callId: firstStepCallId,
-      substantive: firstStepSubstantive,
+      tier: firstStepTier,
     };
-    if (!firstStep || (!firstStepSubstantive && next.substantive)) {
+    if (!firstStep || next.tier > firstStepTier) {
       firstStep = next.label;
       firstStepCallId = event.toolCallId;
-      firstStepSubstantive = next.substantive;
+      firstStepTier = next.tier;
     }
 
     const prevStep = step;
+    if (!next.declared) {
+      if (turnState.hasTurnNarrative && step) {
+        activeCalls.set(event.toolCallId, { step, prevStep, prevFirstStep, updatedTitle: false });
+        return;
+      }
+      if (step?.tier === 2 && (next.generic === true || next.tier === 0)) {
+        activeCalls.set(event.toolCallId, { step, prevStep, prevFirstStep, updatedTitle: false });
+        return;
+      }
+    }
+
     if (!next.declared && step?.group === next.group) {
       if (step.declared || step.label === next.label) {
         activeCalls.set(event.toolCallId, { step, prevStep, prevFirstStep, updatedTitle: false });
@@ -390,7 +1026,7 @@ export default function install(pi: ExtensionAPI): void {
     if (didNotRun && firstStepCallId === event.toolCallId) {
       firstStep = entry.prevFirstStep.label;
       firstStepCallId = entry.prevFirstStep.callId;
-      firstStepSubstantive = entry.prevFirstStep.substantive;
+      firstStepTier = entry.prevFirstStep.tier;
     }
 
     if (activeCalls.size > 0) {
@@ -457,6 +1093,7 @@ export default function install(pi: ExtensionAPI): void {
     else resultKey = 'completed';
     activeCalls.clear();
     namedCalls.clear();
+    resetTurnState();
     render(ctx);
   });
 
@@ -471,7 +1108,7 @@ export default function install(pi: ExtensionAPI): void {
       resultKey = '';
       firstStep = '';
       firstStepCallId = '';
-      firstStepSubstantive = false;
+      firstStepTier = 0;
       step = undefined;
       render(ctx);
     }
