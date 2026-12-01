@@ -204,7 +204,7 @@ const BOLD_HEADING_RE = /(?:^|\n)[ \t]*(?:#{1,6}[ \t]+)?\*\*([^*\n]+?)\*\*/gu;
 const THINKING_INTENT_PREFIX_RE =
   /^(?:let\s+me|let's|i['’]ll|i\s+will|i\s+need\s+to|i\s+should|i['’]m\s+going\s+to|now\s+let\s+me|first,\s+let\s+me|我先|先|接下来(?:我来|需要)?|下面(?:我先|来)?|需要)\s*/iu;
 const CONVERSATIONAL_LEAD_RE =
-  /^(?:好的[，,。]?\s*|我先\s*|接下来(?:我来)?\s*|下面(?:我先)?\s*|先\s*|first,\s*|now\s+|i['’]ll\s+|i\s+will\s+|i['’]m\s+going\s+to\s+|let\s+me\s+|let's\s+)/iu;
+  /^(?:(?:好的[，,。]?\s*)?(?:我先|接下来(?:我来)?|下面(?:我先)?|先)\s*|好的[，,。]?\s*|first,\s*|now\s+|i['’]ll\s+|i\s+will\s+|i['’]m\s+going\s+to\s+|let\s+me\s+|let's\s+)/iu;
 const TRIVIAL_INTENT_RE = /^(?:see|think|check|look|try|看看|想想|看一下|试试)$/iu;
 const SAFE_SEARCH_PATTERN_RE = /^[A-Za-z0-9_.-]{2,28}$/u;
 const THINKING_HEAD_LIMIT = 512;
@@ -267,16 +267,67 @@ function trimAtClauseBoundary(text: string, limit = 48): string {
   return bestPrefix || shortText(text, limit);
 }
 
-function cleanSummaryText(value: string, limit = 48): string {
+const BLOCK_HTML_TAG_RE =
+  /<\/?(?:br|hr|p|div|li|ul|ol|tr|td|th|h[1-6]|blockquote|section|article|header|footer|pre)(?:\s+[^<>]*|\s*\/)?>/giu;
+const KNOWN_INLINE_HTML_TAG_RE =
+  /<\/?(?:a|abbr|b|cite|code|dd|del|details|dl|dt|em|figcaption|figure|font|i|img|ins|kbd|mark|q|s|samp|small|span|strike|strong|sub|summary|sup|table|tbody|thead|u|var)(?:\s+[^<>]*|\s*\/)?>/giu;
+const GENERIC_HTML_TAG_RE =
+  /<(?:\/[a-zA-Z][a-zA-Z0-9-]*\s*|[a-zA-Z][a-zA-Z0-9-]*(?:\s+[a-zA-Z_:][^<>]*|\s*\/))>/gu;
+const LINE_PREFIX_RE =
+  /^[ \t]*(?:#{1,6}[ \t]+|>[ \t]*|[-*+][ \t]+\[[ xX]\][ \t]+|[-*+][ \t]+|\d+[.)][ \t]+|\|[ \t]*)/u;
+
+function stripMarkdown(value: string): string {
   let text = value
-    .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
-    .replace(/`([^`\n]+)`/gu, '$1')
-    .replace(/\*\*([^*\n]+)\*\*/gu, '$1')
-    .replace(/__([^_\n]+)__/gu, '$1')
-    .replace(/(^|\s)\*([^*\n]+)\*(?=\s|$)/gu, '$1$2')
-    .trim();
-  text = text
-    .replace(/^(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+)+/u, '')
+    .replace(/<!--[\s\S]*?-->/gu, '')
+    .replace(/<(https?:\/\/[^>\s]+)>/giu, '$1')
+    .replace(/<mailto:([^>\s]+)>/giu, '$1')
+    .replace(BLOCK_HTML_TAG_RE, ' ')
+    .replace(KNOWN_INLINE_HTML_TAG_RE, '')
+    .replace(GENERIC_HTML_TAG_RE, '')
+    .replace(/(?:^|\n)[ \t]*(?:`{3,}|~{3,})[^\n]*/gu, '\n');
+
+  const lines = text.split(/\r?\n/u).map((rawLine) => {
+    let line = rawLine
+      .replace(/!\[([^\]\n]*)\]\([^)\n]*\)/gu, '$1')
+      .replace(/!\[([^\]\n]*)\]\[[^\]\n]*\]/gu, '$1')
+      .replace(/\[([^\]\n]+)\]\([^)\n]*\)/gu, '$1')
+      .replace(/\[([^\]\n]+)\]\[[^\]\n]*\]/gu, '$1')
+      .replace(/(`+)([^`\n]+?)\1/gu, '$2');
+
+    for (let pass = 0; pass < 2; pass++) {
+      line = line
+        .replace(/(?<!\\)(\*\*\*|___)([^\n]*?\S)\1/gu, '$2')
+        .replace(/(?<!\\)(\*\*|~~|==)([^\n]*?\S)\1/gu, '$2')
+        .replace(/(?<![\\\w])(__|_)(\S(?:[^\n]*?\S)?)\1(?![\w])/gu, '$2')
+        .replace(/(?<!\\)\*(\S(?:[^*\n]*?\S)?)\*/gu, '$1');
+    }
+
+    while (true) {
+      const stripped = line.replace(LINE_PREFIX_RE, '');
+      if (stripped === line) break;
+      line = stripped;
+    }
+
+    return line
+      .replace(/[ \t]+#{1,6}[ \t]*$/u, '')
+      .replace(/[ \t]*\|[ \t]*$/u, '')
+      .replace(/(?<!\\)\*{2,}/gu, '')
+      .replace(/(?<!\\)~{2,}/gu, '')
+      .replace(/(?<!\\)`+/gu, '')
+      .replace(/\\([\\`*_{}[\]()#+\-.!~|<>])/gu, '$1')
+      .trim();
+  });
+
+  return lines.join(' ').replace(/\s+/gu, ' ').trim();
+}
+
+function plainTitleText(value: unknown, limit = 48): string {
+  if (typeof value !== 'string') return '';
+  return shortText(stripMarkdown(value), limit);
+}
+
+function cleanSummaryText(value: string, limit = 48): string {
+  const text = stripMarkdown(value)
     .replace(/[:：.。…;；,，—-]+$/u, '')
     .trim();
   const cleaned = shortText(trimAtClauseBoundary(text, limit), limit);
@@ -304,12 +355,14 @@ function extractLatestThinkingHeader(text: string, finalized: boolean): string {
 }
 
 function extractFirstSentence(text: string): string {
-  const lines = text.split(/\r?\n/u);
+  const cleanedComments = text.replace(/<!--[\s\S]*?-->/gu, '');
+  const lines = cleanedComments.split(/\r?\n/u);
   let firstLine = '';
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) return '';
+    if (/^(?:[-*_][ \t]*){3,}$/u.test(trimmed)) continue;
     firstLine = trimmed;
     break;
   }
@@ -327,13 +380,13 @@ function stripConversationalLeadIn(text: string): string {
 function extractCommentarySummary(text: string): string {
   const header = extractLatestThinkingHeader(text, true);
   if (header) return header;
-  const first = extractFirstSentence(text);
+  const first = stripMarkdown(extractFirstSentence(text));
   if (!first) return '';
   return cleanSummaryText(stripConversationalLeadIn(first));
 }
 
 function extractThinkingIntentFallback(head: string): string {
-  const first = extractFirstSentence(head);
+  const first = stripMarkdown(extractFirstSentence(head));
   if (!first) return '';
   const match = THINKING_INTENT_PREFIX_RE.exec(first);
   if (!match) return '';
@@ -533,8 +586,8 @@ function describeStep(name: string, args: unknown, msg: MessageBundle): StepInfo
     lowerName === 'bash' ||
     lowerName === 'powershell';
   const declared =
-    shortText(record?.displaySummary) ||
-    shortText(display?.name) ||
+    plainTitleText(record?.displaySummary) ||
+    plainTitleText(display?.name) ||
     (isDescriptionTool ? cleanSummaryText(typeof record?.description === 'string' ? record.description : '') : '');
   const action = msg.fileActions.get(name);
   if (declared) {
@@ -606,7 +659,7 @@ export default function install(pi: ExtensionAPI): void {
 
   function defaultTitle(ctx: ExtensionContext): string {
     const project = basename(ctx.cwd) || 'Pi';
-    const name = shortText(pi.getSessionName(), 32);
+    const name = plainTitleText(pi.getSessionName(), 32);
     return name ? `${appTitle} - ${name} - ${project}` : `${appTitle} - ${project}`;
   }
 
@@ -614,7 +667,7 @@ export default function install(pi: ExtensionAPI): void {
     if (!canRender(ctx)) return;
     const msg = MESSAGES[lang];
     const project = basename(ctx.cwd) || 'Pi';
-    const name = shortText(pi.getSessionName(), 32);
+    const name = plainTitleText(pi.getSessionName(), 32);
     const task = name || firstStep || project;
     let title: string;
     if (waiting) title = `${msg.waiting} · ${task}`;

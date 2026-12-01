@@ -991,3 +991,67 @@ test('unnamed session upgrades firstStep to rich narrative and settles under it'
   await session.finish();
   assert.equal(session.title, '重构会话标题提取 · 已完成');
 });
+
+test('titles strip markdown syntax and html tags across all sources while preserving identifiers', async () => {
+  const session = await createSession({ name: '**`登录` _修复_** <span>v2</span>' });
+  await session.emit('agent_start');
+  assert.equal(session.title, '执行中 · 登录 修复 v2');
+
+  // Thinking header with links, inline code, strikethrough, and HTML tags.
+  await session.streamUpdate({ type: 'thinking_start', contentIndex: 0 });
+  await session.streamUpdate({
+    type: 'thinking_delta',
+    contentIndex: 0,
+    delta: '**检查 [`auth.ts`](https://example.com) 中的 <code>OAuth</code> ~~旧~~ 逻辑**\nBody text',
+  });
+  assert.equal(session.title, '检查 auth.ts 中的 OAuth 旧 逻辑 · 登录 修复 v2');
+
+  // Commentary / pre-tool text with HTML comments, headings, checkboxes, inline Chinese emphasis, and HTML tags.
+  await session.emit('turn_start', { turnIndex: 1, timestamp: 2 });
+  const commentarySig = JSON.stringify({ v: 1, id: 'msg_md', phase: 'commentary' });
+  await session.streamUpdate({
+    type: 'text_end',
+    contentIndex: 0,
+    content: '<!-- meta -->\n> - [x] ### **好的，我先**排查*回调*与 <b>user_id</b> 和 <kbd>Array<string></kbd> 处理！',
+    partial: { role: 'assistant', content: [{ type: 'text', text: '', textSignature: commentarySig }] },
+  });
+  assert.equal(session.title, '排查回调与 user_id 和 Array<string> 处理 · 登录 修复 v2');
+
+  // Declared tool summaries, display.name, bash.description, and plan/todo steps strip Markdown/HTML.
+  const tool1 = await session.startTool('bash', {
+    command: 'npm test',
+    displaySummary: '### **运行** `unit_test` <mark>回归</mark>',
+  });
+  assert.equal(session.title, '运行 unit_test 回归 · 登录 修复 v2');
+  await session.endTool(tool1);
+
+  const tool2 = await session.startTool('edit', {
+    path: `${defaultCwd}/src/auth.ts`,
+    display: { name: '![icon](https://x.test/a.png) **更新** _auth_handler_ 逻辑' },
+  });
+  assert.equal(session.title, 'icon 更新 auth_handler 逻辑 · 登录 修复 v2');
+  await session.endTool(tool2);
+
+  const tool3 = await session.startTool('bash', {
+    command: 'node check.js',
+    description: '==验证== <em>边界</em> 情况 `2 * 3`',
+  });
+  assert.equal(session.title, '验证 边界 情况 2 * 3 · 登录 修复 v2');
+  await session.endTool(tool3);
+
+  const planTool = await session.startTool('update_plan', {
+    plan: [{ step: '- [ ] **清理** `legacy_token` <small>代码</small>', status: 'in_progress' }],
+  });
+  assert.equal(session.title, '清理 legacy_token 代码 · 登录 修复 v2');
+  await session.endTool(planTool);
+
+  // Unclosed ** after sentence split must also be stripped cleanly.
+  await session.emit('turn_start', { turnIndex: 2, timestamp: 3 });
+  await session.streamUpdate({ type: 'text_start', contentIndex: 0 });
+  await session.streamUpdate({ type: 'text_delta', contentIndex: 0, delta: '**检查 `extension.ts`。** 更多内容' });
+  await session.streamUpdate({ type: 'toolcall_start', contentIndex: 1 });
+  assert.equal(session.title, '检查 extension.ts · 登录 修复 v2');
+
+  await session.finish();
+  assert.equal(session.title, '登录 修复 v2 · 已完成');
+});
